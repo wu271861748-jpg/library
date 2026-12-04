@@ -5,6 +5,54 @@ XML=b'<?xml version="1.0"?><MA xmlns="http://schemas.malighting.de/grandma2/xml/
 REVISION='a'*40
 
 class BuildTests(unittest.TestCase):
+    def test_only_verified_source_paths_are_reclassified(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=pathlib.Path(directory)
+            source=root/'fixtures'
+            named={
+                'ARTFOX/Artfox-IPstrobe M @11ch.xml': '11ch',
+                'Color Imagination/123@5155@118ch.xml': '123',
+                'Other/123@5155@118ch.xml': '123',
+                '7C Lighting/example.xml': '7C Lighting',
+                'ARTFOX/Artfox-IPstrobe M @13ch.xml': 'Different verified brand',
+            }
+            for relative,manufacturer in named.items():
+                file=source/relative
+                file.parent.mkdir(parents=True,exist_ok=True)
+                file.write_bytes(XML.replace(b'Test Manufacturer',manufacturer.encode()))
+            result=builder.build(source,root/'out','updates-1',revision=REVISION)
+            records={f['path'].split('/ma2/online-updates/',1)[1]: f
+                     for group in result['index']['manufacturers'] for f in group['fixtures']}
+            self.assertEqual([f['brand'] for f in records.values()].count('artfox'),1)
+            self.assertEqual(records['Color Imagination/123@5155@118ch.xml']['manufacturer'],'Color Imagination')
+            self.assertEqual(records['Other/123@5155@118ch.xml']['manufacturer'],'123')
+            self.assertEqual(records['7C Lighting/example.xml']['manufacturer'],'7C Lighting')
+            self.assertEqual(records['ARTFOX/Artfox-IPstrobe M @13ch.xml']['manufacturer'],'Different verified brand')
+            for relative,record in records.items():
+                original=XML.replace(b'Test Manufacturer',named[relative].encode())
+                self.assertEqual((source/relative).read_bytes(),original)
+                self.assertEqual(record['sha256'],hashlib.sha256(original).hexdigest())
+            corrected=records['ARTFOX/Artfox-IPstrobe M @11ch.xml']
+            old={**corrected,'path':'manufacturers/11ch/ma2/online-updates/ARTFOX/Artfox-IPstrobe M @11ch.xml'}
+            prior={**result['index'],'manufacturers':[{'fixtures':[old]}]}
+            migrated=builder.build(source,root/'migrated','updates-2',prior,revision='b'*40)
+            artfox=next(b for b in migrated['index']['manufacturers'] if b['id']=='artfox')
+            self.assertEqual(artfox['fixtures'][0]['downloadUrl'],old['downloadUrl'])
+
+    def test_missing_manufacturer_is_omitted_without_deleting_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=pathlib.Path(directory)
+            source=root/'fixtures'
+            source.mkdir()
+            file=source/'unnamed.xml'
+            raw=XML.replace(b'<manufacturer>Test Manufacturer</manufacturer>',b'<manufacturer/>')
+            file.write_bytes(raw)
+            (source/'valid.xml').write_bytes(XML)
+            result=builder.build(source,root/'out','updates-1',revision=REVISION)
+            self.assertEqual((result['files'],result['unlisted']),(1,1))
+            self.assertEqual(file.read_bytes(),raw)
+            self.assertEqual([b['id'] for b in result['index']['manufacturers']],['test-manufacturer'])
+
     def test_empty_does_not_publish(self):
         with tempfile.TemporaryDirectory() as directory:
             root=pathlib.Path(directory)

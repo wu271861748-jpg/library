@@ -6,6 +6,12 @@ REPOSITORY = 'wu271861748-jpg/library'
 ALIASES = {'clay paky':'claypaky', 'robe lighting':'robe', 'robe lighting s.r.o.':'robe',
            'martin professional':'martin', 'fineart':'fine-art', 'fine art':'fine-art',
            'chauvet professional':'chauvet', 'german light products':'glp'}
+MANUFACTURER_CORRECTIONS = {
+    **{f'ARTFOX/Artfox-IPstrobe M @{n}ch.xml': (f'{n}ch', 'ArtFox')
+       for n in (8, 11, 13, 24, 74, 97)},
+    **{f'Color Imagination/123@{model}@{n}ch.xml': ('123', 'Color Imagination')
+       for model, modes in ((5155, (43, 70, 118)), (6155, (40, 61, 120))) for n in modes},
+}
 
 def encoded(value):
     return (json.dumps(value, ensure_ascii=False, separators=(',', ':')) + '\n').encode('utf8')
@@ -27,9 +33,15 @@ def parse_fixture(file, source):
     if local(root.tag) != 'MA' or not children or any(local(c.tag) not in ('Info','FixtureType') for c in root):
         raise ValueError(f'Not a fixture-only MA2 XML/XMLP: {relative}')
     namespace = root.tag[:-2] if root.tag.startswith('{') else ''
-    manufacturer = children[0].findtext(namespace+'manufacturer','').strip()
-    if not manufacturer or any(c.findtext(namespace+'manufacturer','').strip()!=manufacturer for c in children):
-        raise ValueError(f'Missing or mixed manufacturer: {relative}')
+    manufacturers = {c.findtext(namespace+'manufacturer','').strip() for c in children}
+    if manufacturers == {''}:
+        return None
+    if len(manufacturers) != 1:
+        raise ValueError(f'Mixed manufacturer: {relative}')
+    manufacturer, = manufacturers
+    correction = MANUFACTURER_CORRECTIONS.get(relative)
+    if correction and manufacturer.casefold() == correction[0]:
+        manufacturer = correction[1]
     brand = ALIASES.get(manufacturer.lower(),re.sub(r'[^a-z0-9]+','-',manufacturer.lower()).strip('-'))
     if not brand:
         raise ValueError(f'Manufacturer needs a usable ID: {relative}')
@@ -50,32 +62,37 @@ def build(source,output,version,previous=None,validate_only=False,revision=None)
     if not re.fullmatch(r'updates-[A-Za-z0-9][A-Za-z0-9._-]{0,63}',version):
         raise ValueError('Invalid update version')
     groups = collections.defaultdict(lambda:dict(fixtures=[],paths=set()))
+    unlisted = 0
     for file in sorted(source.rglob('*')):
         if file.is_file() and file.suffix.lower() in ('.xml','.xmlp'):
-            brand,records,target,raw = parse_fixture(file,source)
+            parsed = parse_fixture(file,source)
+            if parsed is None:
+                unlisted += 1
+                continue
+            brand,records,target,raw = parsed
             groups[brand]['fixtures'].extend(records)
             groups[brand]['paths'].add(target)
         elif file.is_file() and file.name!='.gitkeep':
             raise ValueError(f'Only XML/XMLP belong in fixtures/: {file.relative_to(source)}')
     if validate_only:
-        return dict(files=sum(len(g['paths']) for g in groups.values()),manufacturers=len(groups))
+        return dict(files=sum(len(g['paths']) for g in groups.values()),manufacturers=len(groups),unlisted=unlisted)
     if not revision or not re.fullmatch(r'[a-f0-9]{40}',revision):
         raise ValueError('A full Git commit is required for immutable fixture URLs')
     output.mkdir(parents=True,exist_ok=True)
     prior=previous or dict(schema=3,kind='fixture-updates',repository=REPOSITORY,version='updates-0',manufacturers=[])
     if prior.get('schema') not in (2,3) or prior.get('kind')!='fixture-updates' or prior.get('repository')!=REPOSITORY:
         raise ValueError('Not an incremental fixture index')
-    old={f['path']:f for brand in prior['manufacturers'] for f in brand.get('fixtures',[])}
+    old={f['path'].split('/ma2/online-updates/',1)[-1]:f for brand in prior['manufacturers'] for f in brand.get('fixtures',[])}
     manufacturers,changed_files=[],0
     for identity,group in sorted(groups.items()):
         fixtures=group['fixtures']
         for fixture in fixtures:
-            previous_file=old.get(fixture['path'])
+            relative=fixture['path'].split('/ma2/online-updates/',1)[1]
+            previous_file=old.get(relative)
             if previous_file and (previous_file['sha256'],previous_file['bytes'])==(fixture['sha256'],fixture['bytes']):
                 fixture['downloadUrl']=previous_file['downloadUrl']
                 fixture['sourceUrl']=previous_file['sourceUrl']
             else:
-                relative=fixture['path'].split('/ma2/online-updates/',1)[1]
                 quoted=urllib.parse.quote(relative,safe='/')
                 fixture['downloadUrl']=f'https://raw.githubusercontent.com/{REPOSITORY}/{revision}/fixtures/{quoted}'
                 fixture['sourceUrl']=f'https://github.com/{REPOSITORY}/blob/{revision}/fixtures/{quoted}'
@@ -86,7 +103,7 @@ def build(source,output,version,previous=None,validate_only=False,revision=None)
     index=dict(schema=3,kind='fixture-updates',repository=REPOSITORY,version=version if changed else prior['version'],manufacturers=manufacturers)
     (output/'catalog.json').write_bytes(encoded(index))
     (output/'upload-files.txt').write_text('catalog.json\n',encoding='utf8')
-    return dict(publish=changed,changedFiles=changed_files,files=sum(b['files'] for b in manufacturers),index=index)
+    return dict(publish=changed,changedFiles=changed_files,files=sum(b['files'] for b in manufacturers),unlisted=unlisted,index=index)
 
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
